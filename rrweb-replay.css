@@ -1,0 +1,143 @@
+/* replay.css */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+  background: #f5f5f5;
+  min-height: 100vh;
+}
+
+.header {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: white;
+  padding: 20px;
+  text-align: center;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+}
+
+.header h1 {
+  font-size: 28px;
+  margin-bottom: 16px;
+}
+
+.controls {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.zoom-info {
+  text-align: center;
+  margin-top: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.btn {
+  background: white;
+  color: #667eea;
+  border: 2px solid white;
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+}
+
+.btn:hover {
+  background: #667eea;
+  color: white;
+  border-color: #667eea;
+  transform: translateY(-2px);
+}
+
+.container {
+  max-width: 100%;
+  margin: 40px auto;
+  padding: 0 20px;
+  overflow-x: auto; /* 允许横向滚动 */
+}
+
+#player {
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.1);
+  overflow: auto; /* 允许滚动查看完整内容 */
+  width: 100%;
+  min-height: 600px;
+  padding: 20px; /* 内边距防止内容被裁切 */
+  /* 确保容器可以滚动 */
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+/* rrweb player 样式调整 */
+#player > div {
+  width: auto !important; /* 让内容自适应实际宽度 */
+  height: auto !important;
+  display: inline-block !important; /* 容器适应内容宽度 */
+}
+
+#player > div > div {
+  width: auto !important;
+  height: auto !important;
+  max-width: none !important; /* 移除最大宽度限制 */
+  /* 确保内容不被裁切 */
+  overflow: visible !important;
+  position: relative !important;
+}
+
+/* 确保 iframe 正确显示 - 强制修复定位问题 */
+#player iframe {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  border: none !important;
+  position: absolute !important;
+  left: 0 !important;
+  top: 0 !important;
+  transform: none !important;
+  overflow: auto !important;
+  display: block !important;
+}
+
+/* 修复所有可能的定位问题 */
+#player > div > div > * {
+  position: static !important;
+  left: auto !important;
+  top: auto !important;
+  transform: none !important;
+}
+
+/* 但保持 rrweb-player 的特定元素不受影响 */
+#player > div > div > iframe {
+  position: absolute !important;
+  left: 0 !important;
+  top: 0 !important;
+}
+
+.info {
+  max-width: 1400px;
+  margin: 20px auto;
+  padding: 20px;
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+  line-height: 1.8;
+}
+
+.info strong {
+  color: #667eea;
+}
+
+.info span {
+  color: #666;
+  margin-left: 8px;
+}

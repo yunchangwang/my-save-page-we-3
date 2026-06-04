@@ -60,9 +60,18 @@ button {
 同时抓取接口（HAR格式）
 </label>
 </p>
+<p>
+<label style="display:flex;align-items:center;cursor:pointer;">
+<input id="capture-rrweb-checkbox" type="checkbox" style="margin-right:8px;">
+同时录制操作回放（rrweb）
+</label>
+</p>
 <button id="save-settings-button" type="button">保存设置</button>
 <button id="start-button" type="button">开始监听</button>
 <button id="stop-button" type="button">停止监听并保存</button>
+<button id="replay-rrweb-button" type="button">打开录屏回放</button>
+<button id="import-rrweb-button" type="button">导入录屏回放</button>
+<input id="import-rrweb-file" type="file" accept="application/json,.json" hidden>
 <button id="clear-button" type="button">清空缓存快照</button>
 <p id="status">加载中...</p>
 </main>

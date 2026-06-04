@@ -20,7 +20,9 @@
     
     "web_accessible_resources" : [ { "matches": [ "http://*/*", "https://*/*", "file:///*" ],
                                      "resources": [ "download-iframe-GC.html", "download-iframe-GC-dev.html", "download-iframe-MF.html",
-                                                    "download-script.js", "content-fontface-intercept.js" ] } ],
+                                                    "download-script.js", "content-fontface-intercept.js",
+                                                    "lib/rrweb.min.js", "lib/rrweb-player.min.js", "rrweb-content.js",
+                                                    "rrweb-replay.html", "rrweb-replay.js", "rrweb-replay.css" ] } ],
     
     "commands": { "_execute_action": { "description": "Save Page", "suggested_key": { "default": "Alt+A" } },
                   "cancelsave": { "description": "Cancel Save", "suggested_key": { "default": "Alt+C" } } }

@@ -11,6 +11,8 @@ var previousTabState = {};  // 用于记录之前Tab的监听状态
 var isGloballyListening = false;  // 全局监听状态：用户是否开启了监听
 var isMigrating = false;  // 是否正在迁移中（防止重复迁移）
 var isNetworkRecording = false;  // 网络录制状态
+var isRrwebRecording = false;  // rrweb录制状态
+var rrwebRecordingTabId = 0;  // 当前rrweb录制所在Tab
 
 function onLoadPage()
 {
@@ -23,6 +25,10 @@ function onLoadPage()
     document.getElementById("stop-button").addEventListener("click",stopListeningAndSave,false);
     document.getElementById("clear-button").addEventListener("click",clearBufferedSnapshots,false);
     document.getElementById("capture-network-checkbox").addEventListener("change",handleNetworkCheckboxChange,false);
+    document.getElementById("capture-rrweb-checkbox").addEventListener("change",handleRrwebCheckboxChange,false);
+    document.getElementById("replay-rrweb-button").addEventListener("click",openRrwebReplay,false);
+    document.getElementById("import-rrweb-button").addEventListener("click",openRrwebImportPicker,false);
+    document.getElementById("import-rrweb-file").addEventListener("change",handleRrwebImportFile,false);
     window.addEventListener("beforeunload",cleanup,false);
 
     loadSettings();
@@ -54,6 +60,11 @@ async function startListening()
                 await startNetworkRecordingInternal(tab);
             }
 
+            checkbox = document.getElementById("capture-rrweb-checkbox");
+            if (checkbox && checkbox.checked) {
+                await startRrwebRecordingInternal(tab);
+            }
+
             await refreshStatus();
         }
     }
@@ -65,7 +76,7 @@ async function startListening()
 
 async function stopListeningAndSave()
 {
-    var tab,state,snapshots,i,snapshot,content,htmlSnapshots,harData,networkStatus,checkbox,completedRecordings,har;
+    var tab,state,snapshots,i,snapshot,content,htmlSnapshots,harData,rrwebData,networkStatus,checkbox,completedRecordings,har;
 
     setStatus("正在停止监听...");
     console.log("[DEBUG] ========== stopListeningAndSave 开始执行 ==========");
@@ -129,10 +140,25 @@ async function stopListeningAndSave()
             console.log("[DEBUG] 未勾选接口抓取复选框，跳过HAR数据收集");
         }
 
+        checkbox = document.getElementById("capture-rrweb-checkbox");
+        rrwebData = null;
+
+        if (checkbox && checkbox.checked) {
+            if (isRrwebRecording) {
+                await stopRrwebRecordingInternal(rrwebRecordingTabId || tab.id);
+            }
+
+            try {
+                rrwebData = await getRrwebRecordingExport();
+            } catch (e) {
+                console.error("[RRWeb] 获取录屏数据失败:", e);
+            }
+        }
+
         // 收集所有HTML快照（按窗口收集，包含该窗口内所有tab的快照）
         snapshots = await getSnapshotListByWindow(targetWindowId);
 
-        if (snapshots.length == 0)
+        if (snapshots.length == 0 && !harData && !rrwebData)
         {
             setStatus("监听已停止，但没有可保存的数据。");
             await refreshStatus();
@@ -159,7 +185,7 @@ async function stopListeningAndSave()
         // 打包下载（包含HAR数据）
         setStatus("正在打包下载...");
         const folder = sanitizeAutoCaptureFolder(document.getElementById("folder-input").value.trim());
-        await downloadAsZip(htmlSnapshots, harData, folder);
+        await downloadAsZip(htmlSnapshots, harData, rrwebData, folder);
 
         // 清理数据（按窗口清理，清理该窗口内所有tab的快照）
         await sendRuntimeMessage({ type: "clearAutoCaptureSnapshotsByWindow", windowid: targetWindowId });
@@ -170,9 +196,16 @@ async function stopListeningAndSave()
             await clearHarFromIndexedDB();  // 清理 IndexedDB 中的 HAR 数据
         }
 
+        if (rrwebData) {
+            await sendRuntimeMessage({ type: "clearRrwebSnapshotsByWindow", windowId: targetWindowId });
+        }
+
         var statusMessage = "已打包下载 " + htmlSnapshots.length + " 份快照";
         if (harData) {
             statusMessage += " 和 HAR 文件";
+        }
+        if (rrwebData) {
+            statusMessage += " 和 rrweb 录屏";
         }
         statusMessage += "。";
         setStatus(statusMessage);
@@ -220,8 +253,14 @@ async function clearBufferedSnapshots()
             }
         }
 
+        checkbox = document.getElementById("capture-rrweb-checkbox");
+        if (checkbox && checkbox.checked && isRrwebRecording) {
+            await stopRrwebRecordingInternal(rrwebRecordingTabId || tab.id);
+        }
+
         await sendRuntimeMessage({ type: "clearAutoCaptureSnapshotsByWindow", windowid: targetWindowId });
         await sendTabMessage(tab.id,{ type: "resetAutoCaptureStorageState" });
+        await sendRuntimeMessage({ type: "clearRrwebSnapshotsByWindow", windowId: targetWindowId });
 
         setStatus("缓存快照已清空。");
         window.setTimeout(refreshStatus,100);
@@ -234,7 +273,7 @@ async function clearBufferedSnapshots()
 
 async function refreshStatus()
 {
-    var tab,state,storage,lines,folder,limitmb,networkStatus,checkbox;
+    var tab,state,storage,lines,folder,limitmb,networkStatus,rrwebStatus,checkbox;
 
     try
     {
@@ -259,6 +298,15 @@ async function refreshStatus()
             }
         }
 
+        checkbox = document.getElementById("capture-rrweb-checkbox");
+        if (checkbox && checkbox.checked) {
+            try {
+                rrwebStatus = await sendRuntimeMessage({ type: "getRrwebSnapshotsByWindow", windowId: targetWindowId });
+            } catch (e) {
+                console.error("[RRWeb] 获取录屏状态失败:", e);
+            }
+        }
+
         lines = [];
         lines.push("=== 窗口级监控模式 ===");
         lines.push("窗口ID：" + targetWindowId);
@@ -277,6 +325,14 @@ async function refreshStatus()
             if (networkStatus.totalEntryCount > 0) {
                 lines.push("已捕获接口数：" + networkStatus.totalEntryCount);
             }
+        }
+
+        if (rrwebStatus && rrwebStatus.success) {
+            const rrwebSnapshots = rrwebStatus.snapshots || [];
+            const rrwebEvents = rrwebSnapshots.reduce(function(sum,item) { return sum + (item.eventCount || 0); },0);
+            lines.push("rrweb录制：" + (isRrwebRecording ? "进行中" : "未开启"));
+            lines.push("rrweb页面数：" + rrwebSnapshots.length);
+            if (rrwebEvents > 0) lines.push("rrweb事件数：" + rrwebEvents);
         }
 
         folder = document.getElementById("folder-input").value.trim();
@@ -427,7 +483,7 @@ async function downloadSnapshot(htmltext,filename)
     URL.revokeObjectURL(objectURL);
 }
 
-async function downloadAsZip(htmlSnapshots, harData, folder)
+async function downloadAsZip(htmlSnapshots, harData, rrwebData, folder)
 {
     var zip, filename, i, htmlSnapshot, zipBlob, objectURL, downloadId, zipFilename;
 
@@ -457,6 +513,12 @@ async function downloadAsZip(htmlSnapshots, harData, folder)
             const harFilename = "network-" + new Date().toISOString().replace(/[:.]/g, "-") + ".har";
             zip.file(harFilename, harData);
             setStatus("已添加HAR文件到ZIP");
+        }
+
+        if (rrwebData) {
+            const rrwebFilename = "rrweb-recording-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+            zip.file(rrwebFilename, rrwebData);
+            setStatus("已添加rrweb录屏到ZIP");
         }
 
         // 生成 ZIP 文件
@@ -558,6 +620,20 @@ async function ensureCaptureScript(tabId)
     await delay(250);
 }
 
+async function ensureRrwebScript(tabId)
+{
+    var response;
+
+    response = await trySendTabMessage(tabId,{ type: "pingRrwebRecorder" });
+
+    if (response) return;
+
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: [ "lib/rrweb.min.js" ], world: "ISOLATED" });
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: [ "rrweb-content.js" ], world: "ISOLATED" });
+
+    await delay(250);
+}
+
 function getTargetTabId()
 {
     var params,tabId;
@@ -617,7 +693,7 @@ function setupTabTracking()
 
 async function handleTabSwitch(newTabId)
 {
-    var oldTabId, newTab;
+    var oldTabId, newTab, rrwebCheckbox, shouldMigrateRrweb;
 
     // 防止重复迁移
     if (isMigrating) {
@@ -645,12 +721,19 @@ async function handleTabSwitch(newTabId)
     // 如果全局监听已开启，自动在新Tab开启监听
     if (isGloballyListening) {
         isMigrating = true;  // 设置迁移标志
+        rrwebCheckbox = document.getElementById("capture-rrweb-checkbox");
+        shouldMigrateRrweb = Boolean(rrwebCheckbox && rrwebCheckbox.checked && isRrwebRecording);
 
         try {
             // 停止旧Tab的监听（如果存在）
             if (oldTabId > 0 && oldTabId !== newTabId) {
                 await trySendTabMessage(oldTabId, { type: "stopAutoCapture" });
                 console.log("[AutoCapture] 已停止旧Tab的监听:", oldTabId);
+
+                if (shouldMigrateRrweb) {
+                    await stopRrwebRecordingInternal(oldTabId);
+                    console.log("[RRWeb] 已停止旧Tab录制:", oldTabId);
+                }
             }
 
             setStatus("检测到Tab切换，正在将监听迁移到新页面...");
@@ -661,6 +744,11 @@ async function handleTabSwitch(newTabId)
             // 在新Tab开启监听
             await sendTabMessage(newTabId, { type: "startAutoCapture" });
             console.log("[AutoCapture] 监听已迁移到新Tab:", newTabId);
+
+            if (shouldMigrateRrweb) {
+                await startRrwebRecordingInternal(newTab);
+                console.log("[RRWeb] 录制已迁移到新Tab:", newTabId);
+            }
 
             await refreshStatus();
         } catch (e) {
@@ -691,6 +779,12 @@ async function handleTabUpdate(tab)
         try {
             await sendTabMessage(tab.id, { type: "startAutoCapture" });
             console.log("[AutoCapture] 页面更新后已重新开启监听:", tab.id);
+
+            var rrwebCheckbox = document.getElementById("capture-rrweb-checkbox");
+            if (rrwebCheckbox && rrwebCheckbox.checked) {
+                await startRrwebRecordingInternal(tab);
+                console.log("[RRWeb] 页面更新后已重新开启录制:", tab.id);
+            }
         } catch (e) {
             console.error("[AutoCapture] 页面更新后重启监听失败:", e);
         }
@@ -906,6 +1000,266 @@ async function exportHarFile()
     } catch (e) {
         setStatus("导出HAR失败: " + e.message);
     }
+}
+
+/************************************************************************/
+
+/* RRWeb recording functions */
+
+async function handleRrwebCheckboxChange()
+{
+    var checkbox,tab;
+
+    checkbox = document.getElementById("capture-rrweb-checkbox");
+
+    if (isGloballyListening && checkbox.checked && !isRrwebRecording) {
+        try {
+            tab = await getTargetTab();
+            await startRrwebRecordingInternal(tab);
+        } catch (e) {
+            console.error("[RRWeb] 开启录制失败:", e);
+            setStatus("开启rrweb录制失败: " + e.message);
+        }
+    } else if (!checkbox.checked && isRrwebRecording) {
+        await stopRrwebRecordingInternal(rrwebRecordingTabId || targetTabId);
+    }
+
+    refreshStatus();
+}
+
+async function startRrwebRecordingInternal(tab)
+{
+    var response;
+
+    if (!tab || !tab.id) {
+        throw new Error("缺少目标Tab。");
+    }
+
+    if (!tab.url || !/^https?:/i.test(tab.url)) {
+        throw new Error("rrweb只能录制HTTP或HTTPS页面。");
+    }
+
+    await ensureRrwebScript(tab.id);
+
+    response = await chrome.tabs.sendMessage(tab.id,{
+        type: "startRrwebRecording",
+        windowId: targetWindowId
+    });
+
+    if (!response || !response.started) {
+        throw new Error("rrweb内容脚本没有成功启动录制。");
+    }
+
+    isRrwebRecording = true;
+    rrwebRecordingTabId = tab.id;
+}
+
+async function stopRrwebRecordingInternal(tabId)
+{
+    if (!tabId) {
+        isRrwebRecording = false;
+        rrwebRecordingTabId = 0;
+        return;
+    }
+
+    try {
+        await chrome.tabs.sendMessage(tabId,{ type: "stopRrwebRecording" });
+    } catch (e) {
+        console.warn("[RRWeb] 停止录制消息发送失败:", e);
+    }
+
+    isRrwebRecording = false;
+    rrwebRecordingTabId = 0;
+}
+
+async function getRrwebRecordingExport()
+{
+    var response,snapshots,exportableSnapshots,data;
+
+    response = await sendRuntimeMessage({ type: "getRrwebSnapshotsByWindow", windowId: targetWindowId });
+    snapshots = response && response.success ? response.snapshots || [] : [];
+    exportableSnapshots = snapshots.filter(function(snapshot)
+    {
+        return Array.isArray(snapshot.events) && snapshot.events.length > 0;
+    });
+
+    if (exportableSnapshots.length == 0) return null;
+
+    data = {
+        version: 1,
+        type: "crossPage",
+        timeline: "original",
+        replayHint: "Use continuous timeline normalization for smoother playback.",
+        exportedAt: Date.now(),
+        windowId: targetWindowId,
+        pageCount: exportableSnapshots.length,
+        snapshots: exportableSnapshots.map(function(snapshot)
+        {
+            return {
+                url: snapshot.url,
+                title: snapshot.title,
+                startTime: snapshot.startTime,
+                endTime: snapshot.endTime,
+                events: snapshot.events,
+                eventCount: snapshot.eventCount || snapshot.events.length
+            };
+        })
+    };
+
+    return JSON.stringify(data,null,2);
+}
+
+async function openRrwebReplay()
+{
+    chrome.tabs.create({
+        url: chrome.runtime.getURL("rrweb-replay.html?windowId=" + targetWindowId)
+    });
+}
+
+function openRrwebImportPicker()
+{
+    if (isGloballyListening) {
+        setStatus("请先停止监听，再导入录屏回放。");
+        return;
+    }
+
+    const input = document.getElementById("import-rrweb-file");
+    input.value = "";
+    input.click();
+}
+
+async function handleRrwebImportFile()
+{
+    const input = document.getElementById("import-rrweb-file");
+    const file = input.files && input.files[0];
+
+    if (!file) return;
+
+    try {
+        setStatus("正在导入录屏回放...");
+        const text = await file.text();
+        const data = JSON.parse(text);
+        const snapshots = normalizeImportedRrwebRecording(data,file.name);
+        const importWindowId = Date.now();
+
+        for (let i = 0; i < snapshots.length; i++) {
+            const snapshot = snapshots[i];
+            setStatus("正在导入第 " + (i+1) + " / " + snapshots.length + " 个页面...");
+            await sendRuntimeMessage({
+                type: "importRrwebSnapshot",
+                windowId: importWindowId,
+                tabId: 0,
+                url: snapshot.url,
+                title: snapshot.title,
+                events: snapshot.events,
+                startTime: snapshot.startTime,
+                endTime: snapshot.endTime
+            });
+        }
+
+        setStatus("已导入 " + snapshots.length + " 个录屏页面，正在打开回放...");
+        chrome.tabs.create({
+            url: chrome.runtime.getURL("rrweb-replay.html?windowId=" + importWindowId)
+        });
+    } catch (e) {
+        console.error("[RRWeb] 导入录屏失败:", e);
+        setStatus("导入录屏失败。\n" + e.message);
+    }
+}
+
+function normalizeImportedRrwebRecording(data,fileName)
+{
+    if (Array.isArray(data)) {
+        return [ createImportedRrwebSnapshot(data,{
+            title: fileName || "导入的单页录屏",
+            url: "imported://single-page"
+        }) ];
+    }
+
+    if (!data || typeof data != "object") {
+        throw new Error("不支持的录屏文件格式。");
+    }
+
+    if (data.type == "crossPage" && Array.isArray(data.snapshots)) {
+        return data.snapshots.map(function(snapshot,index)
+        {
+            return normalizeImportedRrwebSnapshot(snapshot,"导入页面 " + (index+1));
+        });
+    }
+
+    if (Array.isArray(data.snapshots)) {
+        return data.snapshots.map(function(snapshot,index)
+        {
+            return normalizeImportedRrwebSnapshot(snapshot,"导入页面 " + (index+1));
+        });
+    }
+
+    if (Array.isArray(data.events)) {
+        return [ createImportedRrwebSnapshot(data.events,{
+            title: data.title || fileName || "导入的录屏",
+            url: data.url || "imported://recording",
+            startTime: data.startTime,
+            endTime: data.endTime
+        }) ];
+    }
+
+    throw new Error("没有找到可导入的rrweb事件。");
+}
+
+function normalizeImportedRrwebSnapshot(snapshot,fallbackTitle)
+{
+    if (!snapshot || typeof snapshot != "object") {
+        throw new Error("录屏页面数据格式不正确。");
+    }
+
+    return createImportedRrwebSnapshot(snapshot.events,{
+        title: snapshot.title || fallbackTitle,
+        url: snapshot.url || "imported://recording",
+        startTime: snapshot.startTime,
+        endTime: snapshot.endTime
+    });
+}
+
+function createImportedRrwebSnapshot(events,meta)
+{
+    const validEvents = validateImportedRrwebEvents(events);
+    const startTime = Number(meta.startTime) || validEvents[0].timestamp || Date.now();
+    const endTime = Number(meta.endTime) || validEvents[validEvents.length-1].timestamp || startTime;
+
+    return {
+        title: meta.title || "导入的录屏",
+        url: meta.url || "imported://recording",
+        startTime: startTime,
+        endTime: endTime,
+        events: validEvents,
+        eventCount: validEvents.length
+    };
+}
+
+function validateImportedRrwebEvents(events)
+{
+    if (!Array.isArray(events) || events.length == 0) {
+        throw new Error("录屏事件为空。");
+    }
+
+    const validEvents = events.filter(function(event)
+    {
+        return event &&
+               typeof event == "object" &&
+               typeof event.type == "number" &&
+               typeof event.timestamp == "number" &&
+               event.data != null;
+    });
+
+    if (validEvents.length == 0) {
+        throw new Error("没有找到有效的rrweb事件。");
+    }
+
+    if (!validEvents.some(function(event) { return event.type == 2; })) {
+        throw new Error("录屏缺少FullSnapshot事件，无法回放。");
+    }
+
+    return validEvents;
 }
 
 /************************************************************************/

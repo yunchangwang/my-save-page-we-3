@@ -46,6 +46,7 @@
 
 import * as networkMonitor from "./network-monitor.js";
 import { buildMergedHar } from "./har.js";
+import { saveRrwebEvents, appendRrwebEvents, getRrwebSnapshotsByWindow, clearRrwebSnapshotsByWindow } from "./rrweb-storage.js";
 
 /************************************************************************/
 /*                                                                      */
@@ -1068,6 +1069,75 @@ function(message,sender,sendResponse)
             } catch (error) {
                 console.error("[DEBUG BG] storeHarInIndexedDB 错误:", error);
                 sendResponse({ error: true, message: error.message || String(error) });
+            }
+        })();
+
+        return true;
+    }
+
+    if (message.type === "saveRrwebEvents") {
+        (async function() {
+            try {
+                const tabId = sender.tab?.id || message.tabId || 0;
+                const snapshotId = message.isAppend
+                    ? await appendRrwebEvents(message.snapshotId,message.events)
+                    : await saveRrwebEvents(message.windowId,tabId,message.url,message.title,message.events,message.startTime || Date.now(),Date.now());
+
+                sendResponse({ success: true, snapshotId: snapshotId });
+            } catch (error) {
+                console.error("[RRWeb] 保存事件失败:", error);
+                sendResponse({ success: false, error: error.message || String(error) });
+            }
+        })();
+
+        return true;
+    }
+
+    if (message.type === "getRrwebSnapshotsByWindow") {
+        (async function() {
+            try {
+                const snapshots = await getRrwebSnapshotsByWindow(message.windowId);
+                sendResponse({ success: true, snapshots: snapshots });
+            } catch (error) {
+                console.error("[RRWeb] 获取窗口录制失败:", error);
+                sendResponse({ success: false, snapshots: [], error: error.message || String(error) });
+            }
+        })();
+
+        return true;
+    }
+
+    if (message.type === "importRrwebSnapshot") {
+        (async function() {
+            try {
+                const snapshotId = await saveRrwebEvents(
+                    message.windowId,
+                    message.tabId || 0,
+                    message.url || "",
+                    message.title || "",
+                    message.events || [],
+                    message.startTime || Date.now(),
+                    message.endTime || Date.now()
+                );
+
+                sendResponse({ success: true, snapshotId: snapshotId });
+            } catch (error) {
+                console.error("[RRWeb] 导入录屏失败:", error);
+                sendResponse({ success: false, error: error.message || String(error) });
+            }
+        })();
+
+        return true;
+    }
+
+    if (message.type === "clearRrwebSnapshotsByWindow") {
+        (async function() {
+            try {
+                const count = await clearRrwebSnapshotsByWindow(message.windowId);
+                sendResponse({ success: true, count: count });
+            } catch (error) {
+                console.error("[RRWeb] 清理窗口录制失败:", error);
+                sendResponse({ success: false, count: 0, error: error.message || String(error) });
             }
         })();
 
