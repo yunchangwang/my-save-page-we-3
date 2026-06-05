@@ -11,6 +11,22 @@ var previousTabState = {};  // 用于记录之前Tab的监听状态
 var isGloballyListening = false;  // 全局监听状态：用户是否开启了监听
 var isMigrating = false;  // 是否正在迁移中（防止重复迁移）
 var isNetworkRecording = false;  // 网络录制状态
+var isVideoRecording = false;  // 视频录制状态
+var videoRecorder = null;
+var videoStream = null;
+var videoSessionId = "";
+var videoChunkIndex = 0;
+var videoChunkWritePromises = [];
+var videoChunkWriteError = null;
+var videoRecordedBytes = 0;
+var videoMimeType = "";
+var videoStartedAt = 0;
+var videoTargetTitle = "";
+var videoAudioContext = null;
+var videoCaptureDBPromise = null;
+var videoCaptureDBName = "SavePageWE_Video";
+var videoCaptureDBVersion = 1;
+var videoCaptureChunkStore = "chunks";
 
 function onLoadPage()
 {
@@ -23,6 +39,7 @@ function onLoadPage()
     document.getElementById("stop-button").addEventListener("click",stopListeningAndSave,false);
     document.getElementById("clear-button").addEventListener("click",clearBufferedSnapshots,false);
     document.getElementById("capture-network-checkbox").addEventListener("change",handleNetworkCheckboxChange,false);
+    document.getElementById("capture-video-checkbox").addEventListener("change",handleVideoCheckboxChange,false);
     window.addEventListener("beforeunload",cleanup,false);
 
     loadSettings();
@@ -33,7 +50,7 @@ function onLoadPage()
 
 async function startListening()
 {
-    var tab,state,checkbox;
+    var tab,state,checkbox,videoCheckbox;
 
     setStatus("正在开启监听...");
 
@@ -54,6 +71,11 @@ async function startListening()
                 await startNetworkRecordingInternal(tab);
             }
 
+            videoCheckbox = document.getElementById("capture-video-checkbox");
+            if (videoCheckbox && videoCheckbox.checked) {
+                await startVideoRecordingInternal();
+            }
+
             await refreshStatus();
         }
     }
@@ -65,7 +87,7 @@ async function startListening()
 
 async function stopListeningAndSave()
 {
-    var tab,state,snapshots,i,snapshot,content,htmlSnapshots,harData,networkStatus,checkbox,completedRecordings,har;
+    var tab,state,snapshots,i,snapshot,content,htmlSnapshots,harData,networkStatus,checkbox,videoFiles,completedRecordings,har;
 
     setStatus("正在停止监听...");
     console.log("[DEBUG] ========== stopListeningAndSave 开始执行 ==========");
@@ -129,10 +151,21 @@ async function stopListeningAndSave()
             console.log("[DEBUG] 未勾选接口抓取复选框，跳过HAR数据收集");
         }
 
+        if (isVideoRecording) {
+            try {
+                setStatus("正在停止视频录制...");
+                await stopVideoRecordingInternal(false);
+            } catch (e) {
+                console.error("[Video Recorder] 停止视频录制失败:", e);
+            }
+        }
+
+        videoFiles = await buildVideoFilesForZip();
+
         // 收集所有HTML快照（按窗口收集，包含该窗口内所有tab的快照）
         snapshots = await getSnapshotListByWindow(targetWindowId);
 
-        if (snapshots.length == 0)
+        if (snapshots.length == 0 && !harData && videoFiles.length == 0)
         {
             setStatus("监听已停止，但没有可保存的数据。");
             await refreshStatus();
@@ -159,7 +192,7 @@ async function stopListeningAndSave()
         // 打包下载（包含HAR数据）
         setStatus("正在打包下载...");
         const folder = sanitizeAutoCaptureFolder(document.getElementById("folder-input").value.trim());
-        await downloadAsZip(htmlSnapshots, harData, folder);
+        await downloadAsZip(htmlSnapshots, harData, videoFiles, folder);
 
         // 清理数据（按窗口清理，清理该窗口内所有tab的快照）
         await sendRuntimeMessage({ type: "clearAutoCaptureSnapshotsByWindow", windowid: targetWindowId });
@@ -170,9 +203,17 @@ async function stopListeningAndSave()
             await clearHarFromIndexedDB();  // 清理 IndexedDB 中的 HAR 数据
         }
 
+        if (videoFiles.length > 0) {
+            await clearAllVideoChunksFromIndexedDB();
+            cleanupVideoRecorder();
+        }
+
         var statusMessage = "已打包下载 " + htmlSnapshots.length + " 份快照";
         if (harData) {
             statusMessage += " 和 HAR 文件";
+        }
+        if (videoFiles.length > 0) {
+            statusMessage += " 和视频文件";
         }
         statusMessage += "。";
         setStatus(statusMessage);
@@ -220,6 +261,12 @@ async function clearBufferedSnapshots()
             }
         }
 
+        if (isVideoRecording) {
+            await stopVideoRecordingInternal(true);
+        }
+
+        await clearAllVideoChunksFromIndexedDB();
+
         await sendRuntimeMessage({ type: "clearAutoCaptureSnapshotsByWindow", windowid: targetWindowId });
         await sendTabMessage(tab.id,{ type: "resetAutoCaptureStorageState" });
 
@@ -234,7 +281,7 @@ async function clearBufferedSnapshots()
 
 async function refreshStatus()
 {
-    var tab,state,storage,lines,folder,limitmb,networkStatus,checkbox;
+    var tab,state,storage,lines,folder,limitmb,networkStatus,checkbox,videoElapsed;
 
     try
     {
@@ -277,6 +324,15 @@ async function refreshStatus()
             if (networkStatus.totalEntryCount > 0) {
                 lines.push("已捕获接口数：" + networkStatus.totalEntryCount);
             }
+        }
+
+        if (isVideoRecording) {
+            videoElapsed = Math.floor((Date.now()-videoStartedAt)/1000);
+            lines.push("视频录制：进行中（" + formatDuration(videoElapsed) + "）");
+            lines.push("视频录制范围：" + (videoTargetTitle || "窗口/屏幕"));
+            lines.push("视频缓存：" + formatBytes(videoRecordedBytes));
+        } else if (document.getElementById("capture-video-checkbox").checked) {
+            lines.push("视频录制：未开启");
         }
 
         folder = document.getElementById("folder-input").value.trim();
@@ -427,9 +483,9 @@ async function downloadSnapshot(htmltext,filename)
     URL.revokeObjectURL(objectURL);
 }
 
-async function downloadAsZip(htmlSnapshots, harData, folder)
+async function downloadAsZip(htmlSnapshots, harData, videoFiles, folder)
 {
-    var zip, filename, i, htmlSnapshot, zipBlob, objectURL, downloadId, zipFilename;
+    var zip, filename, i, htmlSnapshot, videoFile, zipBlob, objectURL, downloadId, zipFilename;
 
     try {
         // 检查 JSZip 是否可用
@@ -457,6 +513,17 @@ async function downloadAsZip(htmlSnapshots, harData, folder)
             const harFilename = "network-" + new Date().toISOString().replace(/[:.]/g, "-") + ".har";
             zip.file(harFilename, harData);
             setStatus("已添加HAR文件到ZIP");
+        }
+
+        // 添加视频文件（如果存在）
+        if (videoFiles && videoFiles.length > 0) {
+            for (i = 0; i < videoFiles.length; i++) {
+                videoFile = videoFiles[i];
+                if (videoFile && videoFile.blob) {
+                    zip.file(videoFile.filename, videoFile.blob);
+                    setStatus("正在添加第 " + (i+1) + " / " + videoFiles.length + " 个视频文件...");
+                }
+            }
         }
 
         // 生成 ZIP 文件
@@ -501,6 +568,16 @@ function formatBytes(bytes)
     if (bytes >= 1024*1024) return (bytes/(1024*1024)).toFixed(1) + " MB";
     if (bytes >= 1024) return (bytes/1024).toFixed(1) + " KB";
     return bytes + " B";
+}
+
+function formatDuration(totalSeconds)
+{
+    var minutes,seconds;
+
+    minutes = Math.floor(totalSeconds/60);
+    seconds = totalSeconds%60;
+
+    return minutes + ":" + (seconds < 10 ? "0" : "") + seconds;
 }
 
 function waitForDownload(downloadId)
@@ -713,6 +790,7 @@ function cleanup()
 
     trackingListeners = [];
     stopStatusPolling();
+    cleanupVideoRecorder();
 }
 
 async function getTargetTab()
@@ -906,6 +984,502 @@ async function exportHarFile()
     } catch (e) {
         setStatus("导出HAR失败: " + e.message);
     }
+}
+
+/************************************************************************/
+
+/* Video recording functions */
+
+async function handleVideoCheckboxChange()
+{
+    var checkbox;
+
+    checkbox = document.getElementById("capture-video-checkbox");
+
+    if (isGloballyListening && checkbox.checked && !isVideoRecording) {
+        try {
+            await startVideoRecordingInternal();
+        } catch (e) {
+            console.error("[Video Recorder] handleVideoCheckboxChange 开启视频录制失败:", e);
+        }
+    } else if (!checkbox.checked && isVideoRecording) {
+        await stopVideoRecordingInternal(false);
+    }
+
+    refreshStatus();
+}
+
+async function buildVideoFilesForZip()
+{
+    var chunks,blob,filename;
+
+    if (!videoSessionId) {
+        return [];
+    }
+
+    chunks = await getVideoChunksFromIndexedDB(videoSessionId);
+    blob = new Blob(chunks.map(function(chunk) { return chunk.blob; }),{ type: videoMimeType || "video/webm" });
+
+    if (blob.size == 0) {
+        return [];
+    }
+
+    filename = "recording-display-" + new Date(videoStartedAt || Date.now()).toISOString().replace(/[:.]/g,"-") + ".webm";
+
+    return [ { filename: filename, blob: blob, size: blob.size } ];
+}
+
+async function startVideoRecordingInternal()
+{
+    var stream,recorderOptions;
+
+    try {
+        if (typeof MediaRecorder === "undefined") {
+            throw new Error("当前浏览器不支持 MediaRecorder。");
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            throw new Error("当前浏览器不支持窗口/屏幕录制。");
+        }
+
+        cleanupVideoRecorder();
+        await clearAllVideoChunksFromIndexedDB();
+
+        setStatus("请选择要录制的浏览器窗口或整个屏幕...");
+        stream = await getDisplayMediaStream();
+
+        videoStream = stream;
+        videoSessionId = "display-" + Date.now();
+        videoChunkIndex = 0;
+        videoChunkWritePromises = [];
+        videoChunkWriteError = null;
+        videoRecordedBytes = 0;
+        videoMimeType = chooseVideoMimeType();
+        videoStartedAt = Date.now();
+        videoTargetTitle = "窗口/屏幕";
+        recorderOptions = {
+            videoBitsPerSecond: 2500000,
+            audioBitsPerSecond: 128000
+        };
+
+        if (videoMimeType) {
+            recorderOptions.mimeType = videoMimeType;
+        }
+
+        keepCapturedAudioAudible(stream);
+
+        videoRecorder = new MediaRecorder(stream, recorderOptions);
+        videoRecorder.ondataavailable = function(event) {
+            var index,writePromise;
+
+            if (event.data && event.data.size > 0) {
+                index = videoChunkIndex++;
+                videoRecordedBytes += event.data.size;
+
+                writePromise = storeVideoChunkInIndexedDB(videoSessionId,index,event.data,mimeTypeForChunk(event.data));
+                writePromise = writePromise.catch(function(error) {
+                    videoChunkWriteError = error;
+                    console.error("[Video Recorder] 写入视频分片失败:", error);
+                });
+                videoChunkWritePromises.push(writePromise);
+            }
+        };
+        videoRecorder.onerror = function(event) {
+            console.error("[Video Recorder] MediaRecorder 错误:", event.error || event);
+        };
+        videoRecorder.start(1000);
+        isVideoRecording = true;
+
+        handleDisplayStreamEnded(stream);
+
+        console.log("[Video Recorder] 窗口/屏幕视频录制已开启");
+        setStatus("视频录制已开启");
+    } catch (e) {
+        console.error("[Video Recorder] 开启视频录制失败:", e);
+        cleanupVideoRecorder();
+        setStatus("开启视频录制失败: " + e.message);
+        isVideoRecording = false;
+    }
+}
+
+async function getDisplayMediaStream()
+{
+    try {
+        return await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: 30 },
+            audio: true
+        });
+    } catch (e) {
+        if (e && (e.name == "NotAllowedError" || e.name == "AbortError")) {
+            throw e;
+        }
+
+        console.warn("[Video Recorder] 带音频窗口/屏幕录制失败，降级为仅视频录制:", e);
+        return await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: 30 },
+            audio: false
+        });
+    }
+}
+
+function chooseVideoMimeType()
+{
+    var types,i;
+
+    types = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm"
+    ];
+
+    for (i = 0; i < types.length; i++) {
+        if (MediaRecorder.isTypeSupported(types[i])) {
+            return types[i];
+        }
+    }
+
+    return "";
+}
+
+function keepCapturedAudioAudible(stream)
+{
+    if (!stream || stream.getAudioTracks().length == 0) {
+        return;
+    }
+
+    try {
+        videoAudioContext = new AudioContext();
+        videoAudioContext.createMediaStreamSource(stream).connect(videoAudioContext.destination);
+    } catch (e) {
+        console.warn("[Video Recorder] 无法回放被捕获的Tab音频:", e);
+    }
+}
+
+function mimeTypeForChunk(blob)
+{
+    return blob && blob.type ? blob.type : (videoMimeType || "video/webm");
+}
+
+function handleDisplayStreamEnded(stream)
+{
+    if (!stream) {
+        return;
+    }
+
+    stream.getTracks().forEach(function(track) {
+        track.addEventListener("ended",function() {
+            if (isVideoRecording) {
+                stopVideoRecordingInternal(false).catch(function(error) {
+                    console.error("[Video Recorder] 停止已结束的显示录制失败:", error);
+                });
+            }
+        },{ once: true });
+    });
+}
+
+async function stopVideoRecordingInternal(discard)
+{
+    discard = Boolean(discard);
+
+    return new Promise(function(resolve,reject)
+    {
+        var recorder,sessionId;
+
+        if (!videoRecorder || videoRecorder.state == "inactive") {
+            resolve(null);
+            return;
+        }
+
+        recorder = videoRecorder;
+        sessionId = videoSessionId;
+
+        recorder.onstop = async function()
+        {
+            try {
+                await delay(0);
+                await Promise.all(videoChunkWritePromises);
+
+                if (videoChunkWriteError) {
+                    throw videoChunkWriteError;
+                }
+
+                if (discard) {
+                    await clearVideoSessionFromIndexedDB(sessionId);
+                }
+
+                cleanupVideoRecorder({ keepSession: !discard });
+                console.log("[Video Recorder] 视频录制已停止", { size: videoRecordedBytes });
+                resolve({ sessionId: sessionId });
+            } catch (e) {
+                cleanupVideoRecorder();
+                reject(e);
+            }
+        };
+
+        recorder.onerror = function(event)
+        {
+            cleanupVideoRecorder();
+            reject(event.error || new Error("视频录制失败。"));
+        };
+
+        try {
+            recorder.requestData();
+        } catch (e) {}
+
+        try {
+            recorder.stop();
+        } catch (e) {
+            cleanupVideoRecorder();
+            reject(e);
+        }
+    });
+}
+
+function cleanupVideoRecorder(options)
+{
+    options = options || {};
+
+    if (videoRecorder && videoRecorder.state != "inactive") {
+        try {
+            videoRecorder.stop();
+        } catch (e) {}
+    }
+
+    if (videoStream) {
+        videoStream.getTracks().forEach(function(track) {
+            track.stop();
+        });
+    }
+
+    if (videoAudioContext) {
+        try {
+            videoAudioContext.close();
+        } catch (e) {}
+    }
+
+    videoRecorder = null;
+    videoStream = null;
+    videoChunkIndex = 0;
+    videoChunkWritePromises = [];
+    videoChunkWriteError = null;
+    videoAudioContext = null;
+    isVideoRecording = false;
+
+    if (!options.keepSession) {
+        videoSessionId = "";
+        videoRecordedBytes = 0;
+        videoMimeType = "";
+        videoStartedAt = 0;
+        videoTargetTitle = "";
+    }
+}
+
+/************************************************************************/
+
+/* IndexedDB functions for video chunk storage */
+
+async function openVideoCaptureDB()
+{
+    if (videoCaptureDBPromise == null) {
+        videoCaptureDBPromise = new Promise(function(resolve,reject)
+        {
+            var request;
+
+            request = indexedDB.open(videoCaptureDBName,videoCaptureDBVersion);
+
+            request.onupgradeneeded = function()
+            {
+                var db,store;
+
+                db = request.result;
+
+                if (!db.objectStoreNames.contains(videoCaptureChunkStore)) {
+                    store = db.createObjectStore(videoCaptureChunkStore,{ keyPath: "id", autoIncrement: true });
+                    store.createIndex("sessionid","sessionid",{ unique: false });
+                }
+            };
+
+            request.onsuccess = function()
+            {
+                resolve(request.result);
+            };
+
+            request.onerror = function()
+            {
+                videoCaptureDBPromise = null;
+                reject(request.error || new Error("Failed to open video IndexedDB."));
+            };
+        });
+    }
+
+    return videoCaptureDBPromise;
+}
+
+function videoCaptureRequestToPromise(request)
+{
+    return new Promise(function(resolve,reject)
+    {
+        request.onsuccess = function()
+        {
+            resolve(request.result);
+        };
+
+        request.onerror = function()
+        {
+            reject(request.error || new Error("Video IndexedDB request failed."));
+        };
+    });
+}
+
+function videoCaptureTransactionDone(transaction)
+{
+    return new Promise(function(resolve,reject)
+    {
+        transaction.oncomplete = function()
+        {
+            resolve();
+        };
+
+        transaction.onabort = function()
+        {
+            reject(transaction.error || new Error("Video IndexedDB transaction aborted."));
+        };
+
+        transaction.onerror = function()
+        {
+            reject(transaction.error || new Error("Video IndexedDB transaction failed."));
+        };
+    });
+}
+
+async function storeVideoChunkInIndexedDB(sessionId,index,blob,mimeType)
+{
+    var db,transaction,store;
+
+    db = await openVideoCaptureDB();
+    transaction = db.transaction([ videoCaptureChunkStore ],"readwrite");
+    store = transaction.objectStore(videoCaptureChunkStore);
+
+    await videoCaptureRequestToPromise(store.add({
+        sessionid: sessionId,
+        index: index,
+        blob: blob,
+        size: blob.size || 0,
+        mimetype: mimeType || "",
+        createdat: Date.now()
+    }));
+
+    await videoCaptureTransactionDone(transaction);
+}
+
+async function getVideoChunksFromIndexedDB(sessionId)
+{
+    var db,transaction,store,index,chunks;
+
+    if (!sessionId) {
+        return [];
+    }
+
+    db = await openVideoCaptureDB();
+    transaction = db.transaction([ videoCaptureChunkStore ],"readonly");
+    store = transaction.objectStore(videoCaptureChunkStore);
+    index = store.index("sessionid");
+    chunks = [];
+
+    await new Promise(function(resolve,reject)
+    {
+        var request;
+
+        request = index.openCursor(IDBKeyRange.only(sessionId));
+
+        request.onsuccess = function(event)
+        {
+            var cursor,value;
+
+            cursor = event.target.result;
+
+            if (cursor == null) {
+                resolve();
+                return;
+            }
+
+            value = cursor.value;
+            chunks.push({
+                index: value.index,
+                blob: value.blob,
+                size: value.size || 0,
+                mimetype: value.mimetype || ""
+            });
+
+            cursor.continue();
+        };
+
+        request.onerror = function()
+        {
+            reject(request.error || new Error("Failed to read video chunks."));
+        };
+    });
+
+    await videoCaptureTransactionDone(transaction);
+
+    chunks.sort(function(a,b) { return a.index-b.index; });
+
+    return chunks;
+}
+
+async function clearVideoSessionFromIndexedDB(sessionId)
+{
+    var db,transaction,store,index;
+
+    if (!sessionId) {
+        return;
+    }
+
+    db = await openVideoCaptureDB();
+    transaction = db.transaction([ videoCaptureChunkStore ],"readwrite");
+    store = transaction.objectStore(videoCaptureChunkStore);
+    index = store.index("sessionid");
+
+    await new Promise(function(resolve,reject)
+    {
+        var request;
+
+        request = index.openCursor(IDBKeyRange.only(sessionId));
+
+        request.onsuccess = function(event)
+        {
+            var cursor;
+
+            cursor = event.target.result;
+
+            if (cursor == null) {
+                resolve();
+                return;
+            }
+
+            cursor.delete();
+            cursor.continue();
+        };
+
+        request.onerror = function()
+        {
+            reject(request.error || new Error("Failed to clear video chunks."));
+        };
+    });
+
+    await videoCaptureTransactionDone(transaction);
+}
+
+async function clearAllVideoChunksFromIndexedDB()
+{
+    var db,transaction,store;
+
+    db = await openVideoCaptureDB();
+    transaction = db.transaction([ videoCaptureChunkStore ],"readwrite");
+    store = transaction.objectStore(videoCaptureChunkStore);
+
+    await videoCaptureRequestToPromise(store.clear());
+    await videoCaptureTransactionDone(transaction);
 }
 
 /************************************************************************/
