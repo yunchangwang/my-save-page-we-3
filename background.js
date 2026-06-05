@@ -70,6 +70,7 @@ var autoCaptureDBVersion = 2;  // 升级版本号以添加 windowId 索引
 var autoCaptureSnapshotStore = "snapshots";
 var autoCaptureMetaStore = "meta";
 var autoCaptureMetaTotalBytesKey = "totalbytes";
+var captureControlTabsByWindow = {};
 
 /************************************************************************/
 /*                                                                      */
@@ -698,6 +699,7 @@ function initialize(isfirefox,platformos)
             chrome.contextMenus.create({ id: "viewpageinfo", title: "View Saved Page Info", contexts: contexts, enabled: true });
             chrome.contextMenus.create({ id: "removeresourceloader", title: "Remove Resource Loader", contexts: contexts, enabled: true });
             chrome.contextMenus.create({ id: "opencapturecontrol", title: "打开自动抓取控制台", contexts: [ "action" ], enabled: true });
+            chrome.contextMenus.create({ id: "authorizevideocapture", title: "授权录制当前Tab", contexts: [ "page" ], enabled: true });
             chrome.contextMenus.create({ id: "extractmedia", title: "Extract Image/Audio/Video", contexts: [ "image","audio","video" ], enabled: true });
             
             chrome.contextMenus.create({ id: "saveselectedtabs-basicitems", parentId: "saveselectedtabs", title: "Basic Items", contexts: [ "all" ], enabled: true });
@@ -825,6 +827,11 @@ function(command)
 chrome.contextMenus.onClicked.addListener(
 function(clickData,tab)
 {
+    if (clickData.menuItemId == "authorizevideocapture") {
+        authorizeVideoCaptureTab(tab);
+        return;
+    }
+
     chrome.storage.local.get(null,
     function(local)
     {
@@ -851,6 +858,39 @@ function(clickData,tab)
         else if (clickData.menuItemId == "extractmedia") initiateAction(4,null,null,clickData.srcUrl,false,false,local);
     });
 });
+
+function authorizeVideoCaptureTab(tab)
+{
+    var controlTabId,options;
+
+    if (!tab || tab.id == null) {
+        return;
+    }
+
+    controlTabId = captureControlTabsByWindow[tab.windowId];
+    options = { targetTabId: tab.id };
+
+    if (controlTabId) {
+        options.consumerTabId = controlTabId;
+    }
+
+    chrome.tabCapture.getMediaStreamId(options,
+    function(streamId)
+    {
+        if (chrome.runtime.lastError || !streamId) {
+            chrome.runtime.sendMessage({ type: "authorizedVideoCaptureError",
+                                         tabid: tab.id,
+                                         windowid: tab.windowId,
+                                         message: chrome.runtime.lastError ? chrome.runtime.lastError.message : "没有获取到视频流ID。" },checkError);
+            return;
+        }
+
+        chrome.runtime.sendMessage({ type: "authorizedVideoCaptureStream",
+                                     tabid: tab.id,
+                                     windowid: tab.windowId,
+                                     streamid: streamId },checkError);
+    });
+}
 
 /* Tab event listeners */
 
@@ -978,6 +1018,20 @@ function(details)
 chrome.runtime.onMessage.addListener(
 function(message,sender,sendResponse)
 {
+    if (message.type === "registerCaptureControl") {
+        captureControlTabsByWindow[message.windowid] = message.controltabid;
+        sendResponse({ ok: true });
+        return;
+    }
+
+    if (message.type === "unregisterCaptureControl") {
+        if (captureControlTabsByWindow[message.windowid] === message.controltabid) {
+            delete captureControlTabsByWindow[message.windowid];
+        }
+        sendResponse({ ok: true });
+        return;
+    }
+
     // 处理网络录制相关的消息（不依赖storage）
     if (message.type === "getNetworkRecordings") {
         console.log("[DEBUG BG] getNetworkRecordings 被调用");

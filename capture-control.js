@@ -5,6 +5,7 @@ document.addEventListener("DOMContentLoaded",onLoadPage,false);
 var targetTabId = 0;
 var targetWindowId = 0;
 var initialTabId = 0;
+var controlTabId = 0;
 var statusPollTimer = 0;
 var trackingListeners = [];
 var previousTabState = {};  // 用于记录之前Tab的监听状态
@@ -21,8 +22,13 @@ var videoChunkWriteError = null;
 var videoRecordedBytes = 0;
 var videoMimeType = "";
 var videoStartedAt = 0;
+var videoTargetTabId = 0;
 var videoTargetTitle = "";
 var videoAudioContext = null;
+var videoSegments = [];
+var videoSegmentSequence = 0;
+var isVideoSwitching = false;
+var pendingVideoTabId = 0;
 var videoCaptureDBPromise = null;
 var videoCaptureDBName = "SavePageWE_Video";
 var videoCaptureDBVersion = 1;
@@ -33,6 +39,7 @@ function onLoadPage()
     targetWindowId = getTargetWindowId();
     initialTabId = getInitialTabId();
     targetTabId = initialTabId;  // 初始化时使用初始Tab ID
+    registerCaptureControlTab();
 
     document.getElementById("save-settings-button").addEventListener("click",saveSettings,false);
     document.getElementById("start-button").addEventListener("click",startListening,false);
@@ -40,6 +47,7 @@ function onLoadPage()
     document.getElementById("clear-button").addEventListener("click",clearBufferedSnapshots,false);
     document.getElementById("capture-network-checkbox").addEventListener("change",handleNetworkCheckboxChange,false);
     document.getElementById("capture-video-checkbox").addEventListener("change",handleVideoCheckboxChange,false);
+    chrome.runtime.onMessage.addListener(handleCaptureControlMessage);
     window.addEventListener("beforeunload",cleanup,false);
 
     loadSettings();
@@ -73,7 +81,7 @@ async function startListening()
 
             videoCheckbox = document.getElementById("capture-video-checkbox");
             if (videoCheckbox && videoCheckbox.checked) {
-                await startVideoRecordingInternal();
+                await startVideoRecordingInternal(tab,true);
             }
 
             await refreshStatus();
@@ -154,7 +162,7 @@ async function stopListeningAndSave()
         if (isVideoRecording) {
             try {
                 setStatus("正在停止视频录制...");
-                await stopVideoRecordingInternal(false);
+                await stopVideoRecordingInternal({ discard: false });
             } catch (e) {
                 console.error("[Video Recorder] 停止视频录制失败:", e);
             }
@@ -206,6 +214,7 @@ async function stopListeningAndSave()
         if (videoFiles.length > 0) {
             await clearAllVideoChunksFromIndexedDB();
             cleanupVideoRecorder();
+            resetVideoSegments();
         }
 
         var statusMessage = "已打包下载 " + htmlSnapshots.length + " 份快照";
@@ -213,7 +222,7 @@ async function stopListeningAndSave()
             statusMessage += " 和 HAR 文件";
         }
         if (videoFiles.length > 0) {
-            statusMessage += " 和视频文件";
+            statusMessage += " 和 " + videoFiles.length + " 个视频片段";
         }
         statusMessage += "。";
         setStatus(statusMessage);
@@ -262,10 +271,11 @@ async function clearBufferedSnapshots()
         }
 
         if (isVideoRecording) {
-            await stopVideoRecordingInternal(true);
+            await stopVideoRecordingInternal({ discard: true });
         }
 
         await clearAllVideoChunksFromIndexedDB();
+        resetVideoSegments();
 
         await sendRuntimeMessage({ type: "clearAutoCaptureSnapshotsByWindow", windowid: targetWindowId });
         await sendTabMessage(tab.id,{ type: "resetAutoCaptureStorageState" });
@@ -329,8 +339,12 @@ async function refreshStatus()
         if (isVideoRecording) {
             videoElapsed = Math.floor((Date.now()-videoStartedAt)/1000);
             lines.push("视频录制：进行中（" + formatDuration(videoElapsed) + "）");
-            lines.push("视频录制范围：" + (videoTargetTitle || "窗口/屏幕"));
+            lines.push("视频录制Tab：" + (videoTargetTitle || videoTargetTabId));
             lines.push("视频缓存：" + formatBytes(videoRecordedBytes));
+            lines.push("视频片段：" + (videoSegments.length+1));
+        } else if (videoSegments.length > 0) {
+            lines.push("视频录制：已暂停");
+            lines.push("视频片段：" + videoSegments.length);
         } else if (document.getElementById("capture-video-checkbox").checked) {
             lines.push("视频录制：未开启");
         }
@@ -732,6 +746,10 @@ async function handleTabSwitch(newTabId)
 
             setStatus("检测到Tab切换，正在将监听迁移到新页面...");
 
+            if (document.getElementById("capture-video-checkbox").checked) {
+                await prepareVideoRecordingForTab(newTab);
+            }
+
             // 确保脚本已注入
             await ensureCaptureScript(newTabId);
 
@@ -768,6 +786,11 @@ async function handleTabUpdate(tab)
         try {
             await sendTabMessage(tab.id, { type: "startAutoCapture" });
             console.log("[AutoCapture] 页面更新后已重新开启监听:", tab.id);
+            if (document.getElementById("capture-video-checkbox").checked &&
+                pendingVideoTabId === tab.id &&
+                isVideoCapturableTab(tab)) {
+                setStatus("当前Tab需要授权录制：请在页面右键选择“授权录制当前Tab”。");
+            }
         } catch (e) {
             console.error("[AutoCapture] 页面更新后重启监听失败:", e);
         }
@@ -790,6 +813,7 @@ function cleanup()
 
     trackingListeners = [];
     stopStatusPolling();
+    unregisterCaptureControlTab();
     cleanupVideoRecorder();
 }
 
@@ -888,6 +912,62 @@ function stopStatusPolling()
 function setStatus(text)
 {
     document.getElementById("status").textContent = text;
+}
+
+async function registerCaptureControlTab()
+{
+    var tab;
+
+    try {
+        tab = await chrome.tabs.getCurrent();
+
+        if (!tab || tab.id == null) {
+            return;
+        }
+
+        controlTabId = tab.id;
+        await sendRuntimeMessage({ type: "registerCaptureControl", windowid: targetWindowId, controltabid: controlTabId });
+    } catch (e) {
+        console.error("[AutoCapture] 注册控制台Tab失败:", e);
+    }
+}
+
+function unregisterCaptureControlTab()
+{
+    if (!controlTabId) {
+        return;
+    }
+
+    chrome.runtime.sendMessage({ type: "unregisterCaptureControl", windowid: targetWindowId, controltabid: controlTabId });
+}
+
+function handleCaptureControlMessage(message,sender,sendResponse)
+{
+    if (!message) {
+        return;
+    }
+
+    if (message.type === "authorizedVideoCaptureStream") {
+        retryAuthorizedVideoCapture(message.tabid,message.windowid,message.streamid)
+        .then(function(result) {
+            if (sendResponse) sendResponse(result || { ok: true });
+        })
+        .catch(function(error) {
+            console.error("[Video Recorder] 授权后重试录制失败:", error);
+            if (sendResponse) sendResponse({ ok: false, message: error.message || String(error) });
+        });
+
+        return true;
+    }
+
+    if (message.type === "authorizedVideoCaptureError") {
+        if (!targetWindowId || message.windowid === targetWindowId) {
+            setStatus("授权录制当前Tab失败: " + (message.message || "未知错误"));
+        }
+        return;
+    }
+
+    return;
 }
 
 /************************************************************************/
@@ -992,71 +1072,238 @@ async function exportHarFile()
 
 async function handleVideoCheckboxChange()
 {
-    var checkbox;
+    var checkbox,tab;
 
     checkbox = document.getElementById("capture-video-checkbox");
 
     if (isGloballyListening && checkbox.checked && !isVideoRecording) {
         try {
-            await startVideoRecordingInternal();
+            tab = await getTargetTab();
+            await startVideoRecordingInternal(tab,videoSegmentSequence == 0);
         } catch (e) {
             console.error("[Video Recorder] handleVideoCheckboxChange 开启视频录制失败:", e);
         }
     } else if (!checkbox.checked && isVideoRecording) {
-        await stopVideoRecordingInternal(false);
+        await stopVideoRecordingInternal({ discard: false });
     }
 
     refreshStatus();
 }
 
-async function buildVideoFilesForZip()
+function isVideoCapturableTab(tab)
 {
-    var chunks,blob,filename;
+    var url;
 
-    if (!videoSessionId) {
-        return [];
-    }
+    url = tab && (tab.url || "");
 
-    chunks = await getVideoChunksFromIndexedDB(videoSessionId);
-    blob = new Blob(chunks.map(function(chunk) { return chunk.blob; }),{ type: videoMimeType || "video/webm" });
-
-    if (blob.size == 0) {
-        return [];
-    }
-
-    filename = "recording-display-" + new Date(videoStartedAt || Date.now()).toISOString().replace(/[:.]/g,"-") + ".webm";
-
-    return [ { filename: filename, blob: blob, size: blob.size } ];
+    return /^(https?:|file:)/i.test(url) && tab.status !== "loading";
 }
 
-async function startVideoRecordingInternal()
+async function prepareVideoRecordingForTab(tab)
 {
-    var stream,recorderOptions;
+    if (!tab) {
+        return;
+    }
+
+    if (isVideoRecording) {
+        await stopVideoRecordingInternal({ discard: false });
+    }
+
+    pendingVideoTabId = tab.id;
+
+    if (isVideoCapturableTab(tab)) {
+        setStatus("当前Tab需要授权录制：请在页面右键选择“授权录制当前Tab”。");
+    } else {
+        setStatus("等待页面加载完成后授权视频录制...");
+    }
+
+    console.log("[Video Recorder] 等待Tab授权后开始录制", {
+        tabId: tab.id,
+        url: tab.url,
+        pendingUrl: tab.pendingUrl
+    });
+}
+
+function isVideoAuthorizationError(error)
+{
+    var message;
+
+    message = error && (error.message || String(error));
+
+    return /Extension has not been invoked|activeTab permission|Chrome pages cannot be captured/i.test(message || "");
+}
+
+async function retryAuthorizedVideoCapture(tabId,windowId,streamId)
+{
+    var tab;
+
+    if (windowId && targetWindowId && windowId !== targetWindowId) {
+        return { ok: false, ignored: true };
+    }
+
+    if (!document.getElementById("capture-video-checkbox").checked) {
+        return { ok: false, ignored: true };
+    }
+
+    if (pendingVideoTabId && pendingVideoTabId !== tabId) {
+        return { ok: false, ignored: true };
+    }
+
+    tab = await chrome.tabs.get(tabId);
+
+    if (!isVideoCapturableTab(tab)) {
+        pendingVideoTabId = tab.id;
+        setStatus("等待页面加载完成后开始视频录制...");
+        return { ok: false, pending: true };
+    }
+
+    targetTabId = tab.id;
+    await switchVideoRecordingToTab(tab,streamId);
+    await refreshStatus();
+
+    return { ok: true };
+}
+
+async function switchVideoRecordingToTab(tab,streamId)
+{
+    if (isVideoSwitching) {
+        return;
+    }
+
+    if (!tab || (tab.url && tab.url.startsWith("chrome-extension://"))) {
+        return;
+    }
+
+    if (!isVideoCapturableTab(tab)) {
+        pendingVideoTabId = tab.id;
+        return;
+    }
+
+    if (!streamId && videoSegmentSequence > 0) {
+        pendingVideoTabId = tab.id;
+        setStatus("当前Tab需要授权录制：请在页面右键选择“授权录制当前Tab”。");
+        return;
+    }
+
+    if (isVideoRecording && videoTargetTabId === tab.id) {
+        return;
+    }
+
+    isVideoSwitching = true;
 
     try {
+        if (isVideoRecording) {
+            setStatus("正在切换视频录制片段...");
+            await stopVideoRecordingInternal({ discard: false });
+        }
+
+        await startVideoRecordingInternal(tab,false,streamId);
+        pendingVideoTabId = 0;
+    } catch (e) {
+        console.error("[Video Recorder] 切换视频录制Tab失败:", e);
+        if (isVideoAuthorizationError(e)) {
+            pendingVideoTabId = tab.id;
+            setStatus("当前Tab需要授权录制：请在页面右键选择“授权录制当前Tab”。");
+        } else {
+            setStatus("切换视频录制失败: " + e.message);
+        }
+    } finally {
+        isVideoSwitching = false;
+    }
+}
+
+function resetVideoSegments()
+{
+    videoSegments = [];
+    videoSegmentSequence = 0;
+    pendingVideoTabId = 0;
+}
+
+function createVideoSegmentFilename(sequence,startedAt,tabId)
+{
+    return "recording-" +
+           String(sequence).padStart(3,"0") + "-" +
+           new Date(startedAt).toISOString().replace(/[:.]/g,"-") +
+           "-tab-" + tabId +
+           ".webm";
+}
+
+async function buildVideoFilesForZip()
+{
+    var files,i,segment,chunks,blob;
+
+    files = [];
+
+    for (i = 0; i < videoSegments.length; i++) {
+        segment = videoSegments[i];
+        chunks = await getVideoChunksFromIndexedDB(segment.sessionId);
+        blob = new Blob(chunks.map(function(chunk) { return chunk.blob; }),{ type: segment.mimeType || "video/webm" });
+
+        if (blob.size > 0) {
+            files.push({
+                filename: segment.filename,
+                blob: blob,
+                size: blob.size
+            });
+        }
+    }
+
+    return files;
+}
+
+async function startVideoRecordingInternal(tab, resetSession, authorizedStreamId)
+{
+    var streamId,stream,recorderOptions;
+
+    try {
+        if (resetSession === undefined) {
+            resetSession = true;
+        }
+
+        if (!tab) {
+            setStatus("开启视频录制失败: 缺少目标Tab");
+            return;
+        }
+
+        if (tab.url && tab.url.startsWith("chrome-extension://")) {
+            setStatus("开启视频录制失败: 不能录制扩展页面");
+            return;
+        }
+
+        if (!isVideoCapturableTab(tab)) {
+            pendingVideoTabId = tab.id;
+            setStatus("等待页面加载完成后开始视频录制...");
+            return;
+        }
+
+        if (!chrome.tabCapture || !chrome.tabCapture.getMediaStreamId) {
+            throw new Error("当前浏览器不支持 tabCapture.getMediaStreamId。");
+        }
+
         if (typeof MediaRecorder === "undefined") {
             throw new Error("当前浏览器不支持 MediaRecorder。");
         }
 
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-            throw new Error("当前浏览器不支持窗口/屏幕录制。");
-        }
+        streamId = authorizedStreamId || await getTabMediaStreamId(tab.id);
+        stream = await getTabMediaStream(streamId, true);
 
         cleanupVideoRecorder();
-        await clearAllVideoChunksFromIndexedDB();
 
-        setStatus("请选择要录制的浏览器窗口或整个屏幕...");
-        stream = await getDisplayMediaStream();
+        if (resetSession) {
+            await clearAllVideoChunksFromIndexedDB();
+            resetVideoSegments();
+        }
 
         videoStream = stream;
-        videoSessionId = "display-" + Date.now();
+        videoSessionId = "video-" + Date.now() + "-" + tab.id + "-" + (videoSegmentSequence+1);
         videoChunkIndex = 0;
         videoChunkWritePromises = [];
         videoChunkWriteError = null;
         videoRecordedBytes = 0;
         videoMimeType = chooseVideoMimeType();
         videoStartedAt = Date.now();
-        videoTargetTitle = "窗口/屏幕";
+        videoTargetTabId = tab.id;
+        videoTargetTitle = tab.title || "";
         recorderOptions = {
             videoBitsPerSecond: 2500000,
             audioBitsPerSecond: 128000
@@ -1090,35 +1337,72 @@ async function startVideoRecordingInternal()
         videoRecorder.start(1000);
         isVideoRecording = true;
 
-        handleDisplayStreamEnded(stream);
-
-        console.log("[Video Recorder] 窗口/屏幕视频录制已开启");
+        console.log("[Video Recorder] 视频录制已开启", { tabId: tab.id, title: tab.title });
         setStatus("视频录制已开启");
     } catch (e) {
         console.error("[Video Recorder] 开启视频录制失败:", e);
         cleanupVideoRecorder();
-        setStatus("开启视频录制失败: " + e.message);
+        if (isVideoAuthorizationError(e)) {
+            pendingVideoTabId = tab.id;
+            setStatus("当前Tab需要授权录制：请在页面右键选择“授权录制当前Tab”。");
+        } else {
+            setStatus("开启视频录制失败: " + e.message);
+        }
         isVideoRecording = false;
     }
 }
 
-async function getDisplayMediaStream()
+function getTabMediaStreamId(tabId)
 {
-    try {
-        return await navigator.mediaDevices.getDisplayMedia({
-            video: { frameRate: 30 },
-            audio: true
+    return new Promise(function(resolve,reject)
+    {
+        chrome.tabCapture.getMediaStreamId({ targetTabId: tabId },
+        function(streamId)
+        {
+            if (chrome.runtime.lastError) {
+                reject(new Error(chrome.runtime.lastError.message));
+                return;
+            }
+
+            if (!streamId) {
+                reject(new Error("没有获取到视频流ID。"));
+                return;
+            }
+
+            resolve(streamId);
         });
+    });
+}
+
+async function getTabMediaStream(streamId, includeAudio)
+{
+    var constraints;
+
+    constraints = {
+        audio: includeAudio ? {
+            mandatory: {
+                chromeMediaSource: "tab",
+                chromeMediaSourceId: streamId
+            }
+        } : false,
+        video: {
+            mandatory: {
+                chromeMediaSource: "tab",
+                chromeMediaSourceId: streamId,
+                maxFrameRate: 30
+            }
+        }
+    };
+
+    try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
     } catch (e) {
-        if (e && (e.name == "NotAllowedError" || e.name == "AbortError")) {
-            throw e;
+        if (includeAudio) {
+            console.warn("[Video Recorder] 带音频录制失败，降级为仅视频录制:", e);
+            return await getTabMediaStream(streamId, false);
         }
 
-        console.warn("[Video Recorder] 带音频窗口/屏幕录制失败，降级为仅视频录制:", e);
-        return await navigator.mediaDevices.getDisplayMedia({
-            video: { frameRate: 30 },
-            audio: false
-        });
+        throw e;
     }
 }
 
@@ -1160,41 +1444,33 @@ function mimeTypeForChunk(blob)
     return blob && blob.type ? blob.type : (videoMimeType || "video/webm");
 }
 
-function handleDisplayStreamEnded(stream)
+async function stopVideoRecordingInternal(options)
 {
-    if (!stream) {
-        return;
-    }
-
-    stream.getTracks().forEach(function(track) {
-        track.addEventListener("ended",function() {
-            if (isVideoRecording) {
-                stopVideoRecordingInternal(false).catch(function(error) {
-                    console.error("[Video Recorder] 停止已结束的显示录制失败:", error);
-                });
-            }
-        },{ once: true });
-    });
-}
-
-async function stopVideoRecordingInternal(discard)
-{
-    discard = Boolean(discard);
+    options = options || {};
 
     return new Promise(function(resolve,reject)
     {
-        var recorder,sessionId;
+        var recorder,mimeType,startedAt,targetTabId,targetTitle,sessionId,recordedBytes,segmentSequence;
 
         if (!videoRecorder || videoRecorder.state == "inactive") {
+            cleanupVideoRecorder();
             resolve(null);
             return;
         }
 
         recorder = videoRecorder;
+        mimeType = videoMimeType || recorder.mimeType || "video/webm";
+        startedAt = videoStartedAt || Date.now();
+        targetTabId = videoTargetTabId;
+        targetTitle = videoTargetTitle;
         sessionId = videoSessionId;
+        recordedBytes = videoRecordedBytes;
+        segmentSequence = videoSegmentSequence+1;
 
         recorder.onstop = async function()
         {
+            var segment;
+
             try {
                 await delay(0);
                 await Promise.all(videoChunkWritePromises);
@@ -1203,13 +1479,40 @@ async function stopVideoRecordingInternal(discard)
                     throw videoChunkWriteError;
                 }
 
-                if (discard) {
+                recordedBytes = videoRecordedBytes;
+
+                if (options.discard) {
                     await clearVideoSessionFromIndexedDB(sessionId);
+                } else if (recordedBytes > 0) {
+                    segment = {
+                        sessionId: sessionId,
+                        sequence: segmentSequence,
+                        filename: createVideoSegmentFilename(segmentSequence,startedAt,targetTabId),
+                        mimeType: mimeType,
+                        startedAt: startedAt,
+                        stoppedAt: Date.now(),
+                        tabId: targetTabId,
+                        title: targetTitle,
+                        size: recordedBytes
+                    };
+                    videoSegments.push(segment);
+                    videoSegmentSequence = segmentSequence;
                 }
 
-                cleanupVideoRecorder({ keepSession: !discard });
-                console.log("[Video Recorder] 视频录制已停止", { size: videoRecordedBytes });
-                resolve({ sessionId: sessionId });
+                cleanupVideoRecorder();
+
+                if (!segment) {
+                    resolve(null);
+                    return;
+                }
+
+                console.log("[Video Recorder] 视频录制已停止", {
+                    tabId: targetTabId,
+                    title: targetTitle,
+                    size: recordedBytes
+                });
+
+                resolve(segment);
             } catch (e) {
                 cleanupVideoRecorder();
                 reject(e);
@@ -1235,10 +1538,8 @@ async function stopVideoRecordingInternal(discard)
     });
 }
 
-function cleanupVideoRecorder(options)
+function cleanupVideoRecorder()
 {
-    options = options || {};
-
     if (videoRecorder && videoRecorder.state != "inactive") {
         try {
             videoRecorder.stop();
@@ -1259,19 +1560,17 @@ function cleanupVideoRecorder(options)
 
     videoRecorder = null;
     videoStream = null;
+    videoSessionId = "";
     videoChunkIndex = 0;
     videoChunkWritePromises = [];
     videoChunkWriteError = null;
+    videoRecordedBytes = 0;
+    videoMimeType = "";
+    videoStartedAt = 0;
+    videoTargetTabId = 0;
+    videoTargetTitle = "";
     videoAudioContext = null;
     isVideoRecording = false;
-
-    if (!options.keepSession) {
-        videoSessionId = "";
-        videoRecordedBytes = 0;
-        videoMimeType = "";
-        videoStartedAt = 0;
-        videoTargetTitle = "";
-    }
 }
 
 /************************************************************************/
