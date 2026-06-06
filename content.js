@@ -679,12 +679,6 @@ function storeBufferedCapture(htmltext,filename,pageurl)
         {
             autoCaptureLastSignature = signature;
         }
-        else if (response && response.reason == "limit")
-        {
-            autoCaptureStorageFull = true;
-            autoCaptureListening = false;
-            notifyAutoCaptureStorageFull(response.limitbytes);
-        }
         
         finishBufferedCapture();
     });
@@ -769,21 +763,6 @@ function isTransientSavePageElement(element)
               element.nodeType == 1 &&
               ((element.id && element.id.substr(0,9) == "savepage-") ||
                element.hasAttribute("data-savepage-transient")));
-}
-
-function notifyAutoCaptureStorageFull(limitbytes)
-{
-    var limitmb;
-    
-    if (autoCaptureStorageFullNotified) return;
-    
-    autoCaptureStorageFullNotified = true;
-    limitmb = Math.round((limitbytes || 0)/(1024*1024));
-    
-    showMessage("自动抓取已暂停","自动抓取","自动抓取缓存已达到当前设置上限" +
-                (limitmb > 0 ? "（" + limitmb + " MB）。" : "。") +
-                "\n\n请在“自动抓取控制台”中点击“停止监听并保存”后再继续。",null,
-    function() {});
 }
 
 function createSnapshotFileName(filename,timestamp,sequence)

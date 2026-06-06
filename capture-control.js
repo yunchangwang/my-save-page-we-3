@@ -281,7 +281,7 @@ async function clearBufferedSnapshots()
 
 async function refreshStatus()
 {
-    var tab,state,storage,lines,folder,limitmb,networkStatus,checkbox,videoElapsed;
+    var tab,state,storage,lines,folder,networkStatus,checkbox,videoElapsed;
 
     try
     {
@@ -337,8 +337,6 @@ async function refreshStatus()
 
         folder = document.getElementById("folder-input").value.trim();
         lines.push("保存子目录：" + (folder || "（默认下载目录）"));
-        limitmb = +(document.getElementById("limit-input").value || 0);
-        lines.push("缓存上限：" + (limitmb > 0 ? limitmb + " MB" : "（未设置）"));
         if (storage) lines.push("已用缓存：" + formatBytes(storage.totalbytes || 0));
 
         if (storage && storage.filename) lines.push("最近文件：" + storage.filename);
@@ -354,36 +352,27 @@ async function refreshStatus()
 
 async function loadSettings()
 {
-    var local;
+    var local,folder;
 
-    local = await chrome.storage.local.get([ "options-autocapturefolder", "options-autocapturelimitmb" ]);
+    local = await chrome.storage.local.get([ "options-autocapturefolder" ]);
 
-    // 如果存储的值是旧的默认值10，自动更新为新的默认值100
-    var limitValue = local["options-autocapturelimitmb"];
-    if (limitValue === undefined || limitValue === 10) {
-        limitValue = 100;
-        // 自动保存新的默认值
-        await chrome.storage.local.set({ "options-autocapturelimitmb": 100 });
+    folder = local["options-autocapturefolder"] || "";
+    if (folder == "SavePageWE/AutoCapture")
+    {
+        folder = "AutoWebCapture";
+        await chrome.storage.local.set({ "options-autocapturefolder": folder });
     }
 
-    document.getElementById("folder-input").value = local["options-autocapturefolder"] || "";
-    document.getElementById("limit-input").value = limitValue;
+    document.getElementById("folder-input").value = folder;
 }
 
 async function saveSettings()
 {
-    var folder,limitmb;
+    var folder;
     
     folder = document.getElementById("folder-input").value.trim();
-    limitmb = +(document.getElementById("limit-input").value || 10);
     
-    if (!(limitmb > 0)) limitmb = 10;
-    if (limitmb < 10) limitmb = 10;
-    if (limitmb > 2048) limitmb = 2048;
-    
-    document.getElementById("limit-input").value = limitmb;
-    
-    await chrome.storage.local.set({ "options-autocapturefolder": folder, "options-autocapturelimitmb": limitmb });
+    await chrome.storage.local.set({ "options-autocapturefolder": folder });
     
     setStatus("自动抓取设置已更新。");
     window.setTimeout(refreshStatus,100);
@@ -461,6 +450,22 @@ function sanitizeAutoCaptureFolder(folder)
     return sanitized.join("/");
 }
 
+function buildAutoCaptureZipFilename(folder)
+{
+    var timestamp,basename;
+
+    timestamp = new Date().toISOString().replace(/[:.]/g,"-");
+
+    if (folder == "") return "capture-" + timestamp + ".zip";
+
+    basename = folder.split("/").join("_");
+    basename = basename.replace(/[<>:"/\\|?*\u0000-\u001F]/g,"-");
+
+    if (basename == "") basename = "capture";
+
+    return folder + "/" + basename + "_" + timestamp + ".zip";
+}
+
 async function downloadSnapshot(htmltext,filename)
 {
     var blob,objectURL,downloadId;
@@ -485,7 +490,7 @@ async function downloadSnapshot(htmltext,filename)
 
 async function downloadAsZip(htmlSnapshots, harData, videoFiles, folder)
 {
-    var zip, filename, i, htmlSnapshot, videoFile, zipBlob, objectURL, downloadId, zipFilename;
+    var zip, i, htmlSnapshot, videoFile, zipBlob, objectURL, downloadId, zipFilename;
 
     try {
         // 检查 JSZip 是否可用
@@ -531,7 +536,7 @@ async function downloadAsZip(htmlSnapshots, harData, videoFiles, folder)
         zipBlob = await zip.generateAsync({ type: "blob" });
 
         // 生成文件名
-        zipFilename = folder ? (folder + "/capture-" + new Date().toISOString().replace(/[:.]/g, "-") + ".zip") : "capture-" + new Date().toISOString().replace(/[:.]/g, "-") + ".zip";
+        zipFilename = buildAutoCaptureZipFilename(folder);
 
         // 创建下载
         objectURL = URL.createObjectURL(zipBlob);
