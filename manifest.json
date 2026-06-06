@@ -2,7 +2,7 @@
 "update_url": "https://clients2.google.com/service/update2/crx",
 
     "manifest_version": 3,
-	"name": "Save Page WE",
+	"name": "Auto Web Capture",
 	"version": "33.9",
     
 	"description": "Save a complete web page (as curently displayed) as a single HTML file that can be opened in any browser.",
@@ -12,7 +12,7 @@
     "permissions": [ "tabs", "webNavigation", "downloads","contextMenus", "scripting", "notifications", "storage", "debugger" ],
     "host_permissions": [ "http://*/*", "https://*/*", "file:///*" ],
     
-	"action": { "default_icon": { "16": "icon16.png" }, "default_title": "Save Page WE" },
+	"action": { "default_icon": { "16": "icon16.png" }, "default_title": "Auto Web Capture" },
 
 	"background": { "service_worker": "background.js", "type": "module" },
     "content_scripts": [ { "matches": [ "http://*/*", "https://*/*", "file:///*" ], "js": [ "content-fontface.js" ], "run_at": "document_start", "all_frames": true } ],

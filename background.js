@@ -633,8 +633,7 @@ function initialize(isfirefox,platformos)
         if (!("options-urllistname" in local)) local["options-urllistname"] = "";
         
         if (!("options-savedfilename" in local)) local["options-savedfilename"] = "%TITLE%";
-        if (!("options-autocapturefolder" in local)) local["options-autocapturefolder"] = "SavePageWE/AutoCapture";
-        if (!("options-autocapturelimitmb" in local)) local["options-autocapturelimitmb"] = 10;
+        if (!("options-autocapturefolder" in local) || local["options-autocapturefolder"] == "SavePageWE/AutoCapture") local["options-autocapturefolder"] = "AutoWebCapture";
         if (!("options-replacespaces" in local)) local["options-replacespaces"] = false;
         if (!("options-replacechar" in local)) local["options-replacechar"] = "-";
         if (!("options-maxfilenamelength" in local)) local["options-maxfilenamelength"] = 150;
@@ -2124,20 +2123,13 @@ async function autoCaptureEstimateBytes(html)
 
 async function storeAutoCaptureSnapshot(tabId, windowId, message, local, sendResponse)
 {
-    var db,transaction,snapshotStore,metaStore,totalbytes,limitbytes,size,record,addRequest,countRequest,snapshotcount;
+    var db,transaction,snapshotStore,metaStore,totalbytes,size,record,addRequest,countRequest,snapshotcount;
 
     try
     {
         db = await openAutoCaptureDB();
         totalbytes = await autoCaptureGetTotalBytes();
-        limitbytes = Math.max(10,+(local["options-autocapturelimitmb"] || 10))*1024*1024;
         size = await autoCaptureEstimateBytes(message.html || "");
-
-        if (totalbytes + size > limitbytes)
-        {
-            sendResponse({ stored: false, reason: "limit", totalbytes: totalbytes, limitbytes: limitbytes });
-            return;
-        }
 
         transaction = db.transaction([ autoCaptureSnapshotStore,autoCaptureMetaStore ],"readwrite");
         snapshotStore = transaction.objectStore(autoCaptureSnapshotStore);
@@ -2166,7 +2158,7 @@ async function storeAutoCaptureSnapshot(tabId, windowId, message, local, sendRes
         
         await autoCaptureTransactionDone(transaction);
         
-        sendResponse({ stored: true, id: addRequest.result, snapshotcount: snapshotcount, totalbytes: totalbytes, limitbytes: limitbytes });
+        sendResponse({ stored: true, id: addRequest.result, snapshotcount: snapshotcount, totalbytes: totalbytes });
     }
     catch (e)
     {
@@ -2176,26 +2168,24 @@ async function storeAutoCaptureSnapshot(tabId, windowId, message, local, sendRes
 
 async function getAutoCaptureStorageState(tabId,local,sendResponse)
 {
-    var totalbytes,limitbytes,snapshots,latest;
+    var totalbytes,snapshots,latest;
     
     try
     {
         totalbytes = await autoCaptureGetTotalBytes();
         snapshots = await autoCaptureGetSnapshotSummaries(tabId);
         latest = (snapshots.length > 0) ? snapshots[snapshots.length-1] : null;
-        limitbytes = Math.max(10,+(local["options-autocapturelimitmb"] || 10))*1024*1024;
         
         sendResponse({
             snapshotcount: snapshots.length,
             totalbytes: totalbytes,
-            limitbytes: limitbytes,
             filename: latest ? latest.filename : "",
             capturedat: latest ? latest.capturedat : 0
         });
     }
     catch (e)
     {
-        sendResponse({ snapshotcount: 0, totalbytes: 0, limitbytes: 0, filename: "", capturedat: 0, error: e.message });
+        sendResponse({ snapshotcount: 0, totalbytes: 0, filename: "", capturedat: 0, error: e.message });
     }
 }
 
@@ -2501,11 +2491,11 @@ function updateAction(tab,local)
             chrome.action.setIcon({ tabId: tab.id, path: "icon16-disabled.png"});
         }
         
-        if (!loaded) chrome.action.setTitle({ tabId: tab.id, title: "Save Page WE - page is not ready" });
-        else if (special) chrome.action.setTitle({ tabId: tab.id, title: "Save Page WE - cannot be used with this page" });
-        else if (pagetype == 0) chrome.action.setTitle({ tabId: tab.id, title: "Save Page WE - normal page" });
-        else if (pagetype == 1) chrome.action.setTitle({ tabId: tab.id, title: "Save Page WE - saved page" });
-        else if (pagetype == 2) chrome.action.setTitle({ tabId: tab.id, title: "Save Page WE - saved page with resource loader" });
+        if (!loaded) chrome.action.setTitle({ tabId: tab.id, title: "Auto Web Capture - page is not ready" });
+        else if (special) chrome.action.setTitle({ tabId: tab.id, title: "Auto Web Capture - cannot be used with this page" });
+        else if (pagetype == 0) chrome.action.setTitle({ tabId: tab.id, title: "Auto Web Capture - normal page" });
+        else if (pagetype == 1) chrome.action.setTitle({ tabId: tab.id, title: "Auto Web Capture - saved page" });
+        else if (pagetype == 2) chrome.action.setTitle({ tabId: tab.id, title: "Auto Web Capture - saved page with resource loader" });
         
         if (savestate <= -1) savestate = 9;
         
@@ -2568,7 +2558,7 @@ function checkMenuError()
     if (chrome.runtime.lastError == null) ;
     else if (chrome.runtime.lastError.message.substr(0,29) == "Cannot find menu item with id") ;  /* Chrome - ignore */
     else if (chrome.runtime.lastError.message.substr(0,36) == "Cannot create item with duplicate id") ;  /* Chrome - ignore */
-    else console.log("Save Page WE - " + chrome.runtime.lastError.message);
+    else console.log("Auto Web Capture - " + chrome.runtime.lastError.message);
 }
 
 /************************************************************************/
@@ -2581,7 +2571,7 @@ function checkError()
     else if (chrome.runtime.lastError.message == "Could not establish connection. Receiving end does not exist.") ;  /* Chrome & Firefox - ignore */
     else if (chrome.runtime.lastError.message == "The message port closed before a response was received.") ;  /* Chrome - ignore */
     else if (chrome.runtime.lastError.message == "Message manager disconnected") ;  /* Firefox - ignore */
-    else console.log("Save Page WE - " + chrome.runtime.lastError.message);
+    else console.log("Auto Web Capture - " + chrome.runtime.lastError.message);
 }
 
 /************************************************************************/
